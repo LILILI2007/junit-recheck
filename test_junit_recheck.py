@@ -209,12 +209,12 @@ class Inventory(unittest.TestCase):
         self.verify(2, b"expected --shard", ("1", self.one))
 
 
-class Retries(unittest.TestCase):
+class Comparison(unittest.TestCase):
     def compare(self, code, message, current, baseline=None, show=False):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "current.xml"
             path.write_text(current)
-            cmd = [*PY, TOOL, "retries", path]
+            cmd = [*PY, TOOL, self.command, path]
             if baseline:
                 base = path.with_name("base.xml")
                 base.write_text(baseline)
@@ -226,6 +226,57 @@ class Retries(unittest.TestCase):
             self.assertIn(message, result.stdout + result.stderr)
             return result.stdout
 
+
+class Skips(Comparison):
+    command = "skips"
+    skip = XML.replace("/>", '><skipped type="pytest.skip" message="private"/></testcase>')
+    xfail = skip.replace("pytest.skip", "pytest.xfail")
+
+    def test_new(self):
+        out = self.compare(1, b"skip 0 xfail 1", self.xfail)
+        self.assertNotIn(b"one", out)
+        self.assertNotIn(b"private", out)
+
+    def test_known(self):
+        self.compare(0, b"new 0 changed 0", self.skip, self.skip)
+
+    def test_swapped(self):
+        before = '<testsuites skipped="2">' + self.skip + self.xfail.replace("one", "two") + "</testsuites>"
+        after = '<testsuites skipped="2">' + self.xfail + self.skip.replace("one", "two") + "</testsuites>"
+        out = self.compare(1, b"changed 2", after, before, True)
+        self.assertIn(b'"name": "one"', out)
+        self.assertNotIn(b"private", out)
+
+    def test_cleared(self):
+        self.compare(0, b"cleared 1", XML, self.skip)
+
+    def test_roster(self):
+        self.compare(1, b"roster mismatch", XML, self.skip.replace("one", "two"))
+
+    def test_unknown(self):
+        self.compare(2, b"Expected pytest", self.skip.replace("pytest.skip", "unknown"))
+
+    def test_duplicate(self):
+        self.compare(2, b"Multiple skip", self.skip.replace("<skipped ", "<skipped/><skipped "))
+
+    def test_counts(self):
+        for key in ("skips", "skipped"):
+            self.compare(2, b"skip count mismatch", self.skip.replace("tests=", key + '="0" tests='))
+
+    def test_not_clean(self):
+        for tag in ("failure", "flakyError", "error"):
+            self.compare(2, b"unknown:", self.skip.replace("</testcase>", f"<{tag}/></testcase>"))
+
+    def test_legacy_skips_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.xml"
+            path.write_text(XML.replace("tests=", 'skips="1" tests='))
+            with self.assertRaisesRegex(ValueError, "Nonzero"):
+                xml_report(path, True)
+
+
+class Retries(Comparison):
+    command = "retries"
     flaky = XML.replace("/>", "><flakyFailure/><flakyError/></testcase>")
 
     def test_clean(self):

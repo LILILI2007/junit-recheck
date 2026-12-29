@@ -70,7 +70,7 @@ def checkout():
                 index=hashlib.sha256(index).hexdigest(), files=digest(files))
 
 
-def xml_report(path, require_pass, attempts=None):
+def xml_report(path, require_pass, attempts=None, *, skips=None):
     regular(path)
     with path.open("rb") as stream:
         data = stream.read(16777217)
@@ -80,24 +80,41 @@ def xml_report(path, require_pass, attempts=None):
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("Expected a JUnit suite")
     cases = set()
-    pending = [(root, None)]
+    pending = [(root, None, 0)]
+    counters = ("errors", "failures", "disabled")
+    if skips is None:
+        counters += ("skipped", "skips")
     while pending:
-        suite, start = pending.pop()
+        suite, start, previous = pending.pop()
         if start is not None:
             if "tests" in suite.attrib and int(suite.get("tests")) != len(cases) - start:
                 raise ValueError("JUnit suite count mismatch")
+            if skips is not None:
+                for attr in ("skipped", "skips"):
+                    if attr in suite.attrib and int(suite.get(attr)) != len(skips) - previous:
+                        raise ValueError("JUnit skip count mismatch")
             continue
-        pending.append((suite, len(cases)))
-        if require_pass and any(int(suite.get(k, "0")) != 0 for k in ("errors", "failures", "skipped", "disabled")):
+        pending.append((suite, len(cases), len(skips) if skips is not None else 0))
+        if require_pass and any(int(suite.get(k, "0")) != 0 for k in counters):
             raise ValueError("Nonzero JUnit failures, errors or skips")
         for node in suite:
             if node.tag in ("testsuite", "testsuites"):
-                pending.append((node, None))
+                pending.append((node, None, 0))
             elif node.tag == "testcase":
                 key = node.get("classname", ""), node.get("name", "")
                 if not key[1].strip() or key in cases:
                     raise ValueError("Unnamed or duplicate testcase")
                 allowed = ("properties", "system-out", "system-err")
+                if skips is not None:
+                    entries = node.findall("skipped")
+                    if len(entries) > 1:
+                        raise ValueError("Multiple skip markers")
+                    if entries:
+                        kind = entries[0].get("type")
+                        if kind not in ("pytest.skip", "pytest.xfail"):
+                            raise ValueError("Expected pytest.skip or pytest.xfail")
+                        skips[key] = kind
+                    allowed += ("skipped",)
                 markers = ("flakyFailure", "flakyError")
                 count = sum(c.tag in markers for c in node)
                 if attempts is not None:
@@ -274,15 +291,46 @@ def retries(argv):
     return int(increases > 0)
 
 
+def skips(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py skips", allow_abbrev=False,
+                                     description="Compare pytest skip and xfail markers by case.")
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--show-cases", action="store_true")
+    args = parser.parse_args(argv)
+    current, base = {}, {}
+    cases, _ = xml_report(args.report, True, skips=current)
+    if args.baseline:
+        if args.report.samefile(args.baseline):
+            raise ValueError("Use a separate baseline")
+        expected, _ = xml_report(args.baseline, True, skips=base)
+        if cases != expected:
+            print("roster mismatch: missing", len(expected - cases), "extra", len(cases - expected))
+            return 1
+    added = current.keys() - base.keys()
+    changed = {key for key in current.keys() & base.keys() if current[key] != base[key]}
+    cleared = base.keys() - current.keys()
+    xfails = sum(kind == "pytest.xfail" for kind in current.values())
+    print("cases", len(cases), "skip", len(current) - xfails, "xfail", xfails)
+    print("new", len(added), "changed", len(changed), "cleared", len(cleared))
+    if args.show_cases:
+        for key in sorted(added | changed | cleared):
+            print(json.dumps(dict(classname=key[0], name=key[1], before=base.get(key),
+                                  after=current.get(key))))
+    return int(bool(added or changed))
+
+
 def main(argv):
-    if argv[:1] in (["inventory"], ["retries"]):
+    commands = {"inventory": inventory, "retries": retries, "skips": skips}
+    if argv and argv[0] in commands:
         try:
-            return (inventory if argv[0] == "inventory" else retries)(argv[1:])
+            return commands[argv[0]](argv[1:])
         except (OSError, ValueError, ET.ParseError, LookupError) as exc:
             print("unknown:", ascii(str(exc)), file=sys.stderr)
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Append -- and the exact test command in both modes. See also: inventory --help, retries --help")
+                                     epilog="Append -- and the exact test command in both modes. "
+                                            "See also inventory --help, retries --help, skips --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)

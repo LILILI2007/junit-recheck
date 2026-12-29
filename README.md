@@ -88,6 +88,33 @@ The tool cannot infer retries that the runner omitted. This comparison
 does not check source freshness. The stricter run, check and inventory
 commands continue to reject recovered results as evidence of a clean pass.
 
+## Compare pytest skips and expected failures
+
+[pytest #7009](https://github.com/pytest-dev/pytest/issues/7009)
+illustrates why a skipped count can be misleading. If a test changes
+from an expected failure to a skip, the total can stay the same.
+
+```sh
+python -I -B ../junit_recheck.py skips current.xml
+python -I -B ../junit_recheck.py skips current.xml --baseline previous.xml --show-cases
+```
+
+Use pytest JUnit XML from the same test selection and environment.
+Without a baseline, any skip or xfail marker causes exit 1. With a
+separate trusted baseline, exit 1 means the case roster differs, a
+case gained a marker or a marker changed type in either direction.
+Unchanged and cleared markers pass (exit 0). Exit 2 covers invalid
+inputs, failures, retries, duplicate markers, unsupported skip types
+and inconsistent suite counts. This command accepts only direct
+`skipped` children typed `pytest.skip` or `pytest.xfail`.
+
+The default report gives counts. Use `--show-cases` privately for changed
+case identities and before/after types. A null type means no marker.
+Reasons are ignored. A cleared marker cannot distinguish a normal pass
+from an unmarked unexpected pass. This command checks recorded outcomes
+only. The receipt and inventory commands still require clean results,
+including zero skips in both `skips` and `skipped` suite counters.
+
 ## Scope
 
 * HEAD, checkout location, staged entries, tracked working files (including
