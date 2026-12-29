@@ -66,6 +66,28 @@ which worker should run a case or whether workers used the same build.
 Keep artifacts from each run separate. Use run/check on each worker for
 local freshness. Repeated matrix runs and empty shards are unsupported.
 
+## Detect tests rescued by retries
+
+```sh
+python -I -B ../junit_recheck.py retries current.xml
+python -I -B ../junit_recheck.py retries current.xml --baseline previous.xml --show-cases
+```
+
+For otherwise passing reports this counts direct Surefire-style
+`flakyFailure` and `flakyError` children per case. Without a baseline,
+any marker causes exit 1. With a separate trusted baseline, the roster
+must match and no single case may gain markers. If one test improves
+while another regresses by the same amount, the command still exits 1.
+Exit 0 means the policy passed. Names are hidden unless you request
+`--show-cases`, which adds JSON lines with class, name and marker counts
+among the summary lines. Keep this output private.
+
+Invalid or nonpassing reports, including unresolved `rerunFailure` or
+`rerunError`, produce exit 2. Partial counts are diagnostic only.
+The tool cannot infer retries that the runner omitted. This comparison
+does not check source freshness. The stricter run, check and inventory
+commands continue to reject recovered results as evidence of a clean pass.
+
 ## Scope
 
 * HEAD, checkout location, staged entries, tracked working files (including

@@ -207,3 +207,61 @@ class Inventory(unittest.TestCase):
 
     def test_malformed_id(self):
         self.verify(2, b"expected --shard", ("1", self.one))
+
+
+class Retries(unittest.TestCase):
+    def compare(self, code, message, current, baseline=None, show=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "current.xml"
+            path.write_text(current)
+            cmd = [*PY, TOOL, "retries", path]
+            if baseline:
+                base = path.with_name("base.xml")
+                base.write_text(baseline)
+                cmd.extend(["--baseline", base])
+            if show:
+                cmd.append("--show-cases")
+            result = subprocess.run(cmd, capture_output=True)
+            self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+            self.assertIn(message, result.stdout + result.stderr)
+            return result.stdout
+
+    flaky = XML.replace("/>", "><flakyFailure/><flakyError/></testcase>")
+
+    def test_clean(self):
+        self.compare(0, b"recovered 0", XML)
+
+    def test_recovered(self):
+        out = self.compare(1, b"recovered 1 retry markers 2", self.flaky)
+        self.assertNotIn(b"one", out)
+
+    def test_known(self):
+        self.compare(0, b'"name": "one"', self.flaky, self.flaky, True)
+
+    def test_reduced(self):
+        self.compare(0, b"decreased 1", XML, self.flaky)
+
+    def test_increased(self):
+        self.compare(1, b"increased 1", self.flaky, self.flaky.replace("<flakyError/>", ""))
+
+    def test_swapped(self):
+        before = "<testsuites>" + XML + self.flaky.replace("one", "two") + "</testsuites>"
+        after = "<testsuites>" + self.flaky + XML.replace("one", "two") + "</testsuites>"
+        self.compare(1, b"increased 1 decreased 1", after, before)
+
+    def test_drift(self):
+        self.compare(1, b"roster mismatch", XML, XML.replace("one", "two"))
+
+    def test_unresolved(self):
+        for tag in ("failure", "error", "rerunError", "rerunFailure", "skipped"):
+            self.compare(2, b"Nonpassing", self.flaky.replace("flakyFailure", tag))
+
+    def test_partial(self):
+        self.compare(2, b"partial: retry markers seen 2", self.flaky.replace('tests="1"', 'tests="2"'))
+
+    def test_receipt_still_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.xml"
+            path.write_text(self.flaky)
+            with self.assertRaisesRegex(ValueError, "Recovered failures"):
+                xml_report(path, True)

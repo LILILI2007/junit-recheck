@@ -70,7 +70,7 @@ def checkout():
                 index=hashlib.sha256(index).hexdigest(), files=digest(files))
 
 
-def xml_report(path, require_pass):
+def xml_report(path, require_pass, attempts=None):
     regular(path)
     with path.open("rb") as stream:
         data = stream.read(16777217)
@@ -97,9 +97,17 @@ def xml_report(path, require_pass):
                 key = node.get("classname", ""), node.get("name", "")
                 if not key[1].strip() or key in cases:
                     raise ValueError("Unnamed or duplicate testcase")
+                allowed = ("properties", "system-out", "system-err")
+                markers = ("flakyFailure", "flakyError")
+                count = sum(c.tag in markers for c in node)
+                if attempts is not None:
+                    attempts[key] = count
+                    allowed += markers
+                elif count and require_pass:
+                    raise ValueError("Recovered failures found. Inspect with retries")
                 if require_pass and (node.get("status", "passed") not in ("passed", "run", "success")
                                      or node.get("result", "completed") != "completed"
-                                     or any(c.tag not in ("properties", "system-out", "system-err")
+                                     or any(c.tag not in allowed
                                             for c in node)):
                     raise ValueError("Nonpassing or unsupported testcase")
                 cases.add(key)
@@ -224,15 +232,57 @@ def inventory(argv):
     return 0
 
 
-def main(argv):
-    if argv[:1] == ["inventory"]:
+def retries(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py retries", allow_abbrev=False,
+                                     description="Find recovered failures in passing JUnit cases.")
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--show-cases", action="store_true")
+    args = parser.parse_args(argv)
+
+    def read(path, label):
+        attempts = {}
         try:
-            return inventory(argv[1:])
+            xml_report(path, True, attempts)
+        except (ValueError, OSError, ET.ParseError, LookupError):
+            print(label, "partial: retry markers seen", sum(attempts.values()))
+            raise
+        print(label, "cases", len(attempts), "recovered", sum(n > 0 for n in attempts.values()),
+              "retry markers", sum(attempts.values()))
+        return attempts
+
+    current = read(args.report, "current")
+    if args.baseline:
+        if args.report.samefile(args.baseline):
+            raise ValueError("Use a separate baseline")
+        base = read(args.baseline, "baseline")
+        if base.keys() != current.keys():
+            print("roster mismatch: missing", len(base.keys() - current.keys()),
+                  "extra", len(current.keys() - base.keys()))
+            return 1
+    else:
+        base = dict.fromkeys(current, 0)
+    increases = 0
+    decreases = 0
+    for key in sorted(current):
+        old, new = base[key], current[key]
+        increases += new > old
+        decreases += new < old
+        if args.show_cases and (old or new):
+            print(json.dumps({"class": key[0], "name": key[1], "before": old, "after": new}))
+    print("increased", increases, "decreased", decreases)
+    return int(increases > 0)
+
+
+def main(argv):
+    if argv[:1] in (["inventory"], ["retries"]):
+        try:
+            return (inventory if argv[0] == "inventory" else retries)(argv[1:])
         except (OSError, ValueError, ET.ParseError, LookupError) as exc:
             print("unknown:", ascii(str(exc)), file=sys.stderr)
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Append -- and the exact test command in both modes. See also: inventory --help")
+                                     epilog="Append -- and the exact test command in both modes. See also: inventory --help, retries --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
