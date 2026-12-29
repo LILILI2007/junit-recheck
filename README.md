@@ -43,6 +43,29 @@ Reference order, timing and outcome do not matter. The set of
 test with another prints `stale: missing 1 extra 1`. Without a reference,
 a successful subset can pass. The tool cannot infer the intended suite.
 
+## Check a split run
+
+When parallel workers produce separate XML files, check the set before
+merging. Feed the expected worker count from the job plan and a trusted
+full-suite report. Use each worker's original one-based index and total,
+even if a worker is missing. Do not renumber downloaded artifacts.
+
+```sh
+python -I -B ../junit_recheck.py inventory --expect ../full.xml --total 2 --shard 2/2 ../b.xml --shard 1/2 ../a.xml
+```
+
+Order is irrelevant. Each index from 1 through the expected total (up to
+10,000) must occur once. Every XML must have passing cases, with no
+overlap across shards. The union must equal the reference roster.
+Exit 0 means complete, 1 means inconsistent labels, gaps, overlap or
+roster drift, and 2 means invalid arguments or unverifiable XML.
+
+This standalone command works outside Git. It trusts the supplied labels
+and checks aggregate coverage only. It cannot verify the run ID, freshness,
+which worker should run a case or whether workers used the same build.
+Keep artifacts from each run separate. Use run/check on each worker for
+local freshness. Repeated matrix runs and empty shards are unsupported.
+
 ## Scope
 
 * HEAD, checkout location, staged entries, tracked working files (including

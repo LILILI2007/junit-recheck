@@ -151,3 +151,59 @@ class Tests(unittest.TestCase):
                 self.report.write_text(xml)
                 with self.assertRaises((ValueError, SyntaxError)):
                     xml_report(self.report, True)
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.one = self.base / "one.xml"
+        self.two = self.base / "two.xml"
+        self.ref = self.base / "all.xml"
+        self.one.write_text(XML)
+        self.two.write_text(XML.replace("one", "two"))
+        self.ref.write_text("<testsuites>" + XML + self.two.read_text() + "</testsuites>")
+
+    def verify(self, code, message, *pairs):
+        cmd = [*PY, TOOL, "inventory", "--expect", self.ref, "--total", "2"]
+        for label, path in pairs:
+            cmd.extend(["--shard", label, path])
+        result = subprocess.run(cmd, cwd=self.base, capture_output=True)
+        self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+        self.assertIn(message, result.stdout + result.stderr)
+
+    def test_reverse(self):
+        self.verify(0, b"2 passing", ("2/2", self.two), ("1/2", self.one))
+
+    def test_missing(self):
+        self.verify(1, b"missing shards 1 first 2", ("1/2", self.one))
+
+    def test_empty(self):
+        self.verify(1, b"missing shards 2")
+
+    def test_duplicate(self):
+        self.verify(1, b"duplicate shard", ("1/2", self.one), ("01/2", self.two))
+
+    def test_inconsistent(self):
+        self.verify(1, b"inconsistent", ("1/3", self.one))
+
+    def test_range(self):
+        self.verify(1, b"out of range", ("0/2", self.one))
+
+    def test_overlap(self):
+        self.verify(1, b"overlapping cases", ("1/2", self.one), ("2/2", self.one))
+
+    def test_wrong_roster(self):
+        self.two.write_text(XML.replace("one", "three"))
+        self.verify(1, b"missing 1 extra 1", ("1/2", self.one), ("2/2", self.two))
+
+    def test_bad_xml(self):
+        self.two.write_text("<broken")
+        self.verify(2, b"Cannot verify shard 2", ("1/2", self.one), ("2/2", self.two))
+
+    def test_self(self):
+        self.verify(2, b"separate reference", ("1/2", self.ref), ("2/2", self.two))
+
+    def test_malformed_id(self):
+        self.verify(2, b"expected --shard", ("1", self.one))

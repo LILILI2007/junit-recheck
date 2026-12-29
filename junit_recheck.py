@@ -174,9 +174,65 @@ def execute(args, cmd):
     return 0
 
 
+def inventory(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py inventory", allow_abbrev=False,
+                                     description="Compare disjoint JUnit shards with a reference.")
+    parser.add_argument("--expect", required=True, type=Path)
+    parser.add_argument("--total", type=int, required=True)
+    parser.add_argument("--shard", nargs=2, metavar=("N/M", "XML"), action="append", default=[])
+    args = parser.parse_args(argv)
+    if not 1 <= args.total <= 10000:
+        parser.error("expected --total in 1..10000")
+    reports = {}
+    for label, path in args.shard:
+        number, _, total = label.partition("/")
+        if not all(x.isascii() and x.isdecimal() and 1 <= len(x) <= 5 for x in (number, total)):
+            parser.error("expected --shard N/M FILE")
+        i = int(number)
+        if int(total) != args.total:
+            print("inconsistent shard total", label)
+            return 1
+        if not 1 <= i <= args.total:
+            print("out of range shard", label)
+            return 1
+        if i in reports:
+            print("duplicate shard", i)
+            return 1
+        reports[i] = Path(path)
+    missing = sorted(set(range(1, args.total + 1)) - reports.keys())
+    if missing:
+        print("missing shards", len(missing), "first", missing[0])
+        return 1
+    expected = xml_report(args.expect, False)[0]
+    seen = set()
+    for i in sorted(reports):
+        try:
+            if reports[i].samefile(args.expect):
+                raise ValueError("Use a separate reference")
+            part = xml_report(reports[i], True)[0]
+        except (OSError, ValueError, ET.ParseError, LookupError) as exc:
+            raise ValueError("Cannot verify shard %d: %s" % (i, exc)) from exc
+        overlap = len(seen & part)
+        if overlap:
+            print("overlapping cases", overlap, "in shard", i)
+            return 1
+        seen.update(part)
+    if seen != expected:
+        print("roster mismatch: missing", len(expected - seen), "extra", len(seen - expected))
+        return 1
+    print("complete", args.total, "shards", len(seen), "passing cases")
+    return 0
+
+
 def main(argv):
+    if argv[:1] == ["inventory"]:
+        try:
+            return inventory(argv[1:])
+        except (OSError, ValueError, ET.ParseError, LookupError) as exc:
+            print("unknown:", ascii(str(exc)), file=sys.stderr)
+            return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Append -- and the exact test command in both modes.")
+                                     epilog="Append -- and the exact test command in both modes. See also: inventory --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
