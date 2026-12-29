@@ -1,0 +1,199 @@
+"""Check a fresh JUnit run against Git inputs and an optional case roster."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from xml.etree import ElementTree as ET
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, separators=(",", ":"),
+                                     sort_keys=True).encode()).hexdigest()
+
+
+def regular(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+        raise ValueError("Expected a regular file")
+    return info
+
+
+def contents(path):
+    info = regular(path)
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(262144), b""):
+            h.update(chunk)
+    return info.st_mode, h.hexdigest()
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
+
+
+def checkout():
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE",
+                                     "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")):
+        raise ValueError("Use a normal Git environment")
+    if git("rev-parse", "--show-prefix").strip(b"\r\n"):
+        raise ValueError("Run from the checkout root")
+    head = git("rev-parse", "--verify", "HEAD").strip().decode("ascii")
+    index = git("ls-files", "--stage", "-v", "-z")
+    paths = set()
+    for entry in index.split(b"\0")[:-1]:
+        meta, name = entry.split(b"\t", 1)
+        flag, mode, _, stage = meta.split()
+        if flag != b"H" or mode not in (b"100644", b"100755") or stage != b"0":
+            raise ValueError("Unsupported index flags, conflict, link or submodule")
+        paths.add(name)
+    paths.update(git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")[:-1])
+    files = []
+    for raw in sorted(paths):
+        name = raw.decode("utf8") if os.name == "nt" else os.fsdecode(raw)
+        path = Path(name)
+        if path.anchor or ".." in path.parts or not path.parts:
+            raise ValueError("Unexpected Git path")
+        try:
+            for parent in reversed(path.parents):
+                info = parent.lstat()
+                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                    raise ValueError("Unsupported directory link or non-directory")
+            item = contents(path)
+        except FileNotFoundError:
+            item = None
+        files.append((name, item))
+    return dict(location=digest(str(Path.cwd())), head=digest(head),
+                index=hashlib.sha256(index).hexdigest(), files=digest(files))
+
+
+def xml_report(path, require_pass):
+    regular(path)
+    with path.open("rb") as stream:
+        data = stream.read(16777217)
+    if len(data) > 16777216 or b"\0" in data or b"<!DOCTYPE" in data:
+        raise ValueError("Expected DTD-free UTF-8 XML up to 16 MiB")
+    root = ET.fromstring(data.decode("utf-8-sig"))
+    if root.tag not in ("testsuite", "testsuites"):
+        raise ValueError("Expected a JUnit suite")
+    cases = set()
+    pending = [(root, None)]
+    while pending:
+        suite, start = pending.pop()
+        if start is not None:
+            if "tests" in suite.attrib and int(suite.get("tests")) != len(cases) - start:
+                raise ValueError("JUnit suite count mismatch")
+            continue
+        pending.append((suite, len(cases)))
+        if require_pass and any(int(suite.get(k, "0")) != 0 for k in ("errors", "failures", "skipped", "disabled")):
+            raise ValueError("Nonzero JUnit failures, errors or skips")
+        for node in suite:
+            if node.tag in ("testsuite", "testsuites"):
+                pending.append((node, None))
+            elif node.tag == "testcase":
+                key = node.get("classname", ""), node.get("name", "")
+                if not key[1].strip() or key in cases:
+                    raise ValueError("Unnamed or duplicate testcase")
+                if require_pass and (node.get("status", "passed") not in ("passed", "run", "success")
+                                     or node.get("result", "completed") != "completed"
+                                     or any(c.tag not in ("properties", "system-out", "system-err")
+                                            for c in node)):
+                    raise ValueError("Nonpassing or unsupported testcase")
+                cases.add(key)
+            elif node.tag not in ("properties", "system-out", "system-err"):
+                raise ValueError("Unsupported JUnit element")
+    if not cases:
+        raise ValueError("No testcases")
+    return cases, hashlib.sha256(data).hexdigest()
+
+
+def snapshot(args, cmd):
+    state = checkout()
+    state["command"] = digest(cmd)
+    state["variant"] = digest(args.variant)
+    state["inputs"] = digest([(str(p.absolute()), contents(p)) for p in args.input])
+    expected = xml_report(args.expect, False)[0] if args.expect else None
+    state["expect"] = digest(sorted(expected) if expected else None)
+    state["report_path"] = digest(str(args.report.absolute()))
+    return state, expected
+
+
+def outside(path):
+    if Path.cwd() in path.resolve().parents or path.resolve() == Path.cwd():
+        raise ValueError("Keep report and receipt outside the checkout")
+
+
+def execute(args, cmd):
+    outside(args.report)
+    outside(args.receipt)
+    if args.report.resolve() == args.receipt.resolve():
+        raise ValueError("Use distinct output paths")
+    before, expected = snapshot(args, cmd)
+    if args.mode == "run":
+        if any(os.path.lexists(p) for p in (args.report, args.receipt)):
+            raise ValueError("Use new report and receipt paths for each run")
+        result = subprocess.run(cmd)
+        if result.returncode:
+            print("failed", result.returncode)
+            return 1
+        after, _ = snapshot(args, cmd)
+        if before != after:
+            print("stale: inputs changed during run")
+            return 1
+    cases, report_hash = xml_report(args.report, True)
+    if expected is not None and cases != expected:
+        print("stale: missing", len(expected - cases), "extra", len(cases - expected))
+        return 1
+    record = dict(version=1, count=len(cases), report=report_hash, **before)
+    if args.mode == "run":
+        with args.receipt.open("x", encoding="ascii") as stream:
+            json.dump(record, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+        print("recorded", len(cases), "passing cases")
+        return 0
+    regular(args.receipt)
+    with args.receipt.open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("Invalid receipt size")
+    old = json.loads(raw.decode("ascii"))
+    if (not isinstance(old, dict) or old.keys() != record.keys() or type(old["version"]) is not int or old["version"] != 1
+            or type(old["count"]) is not int or old["count"] <= 0
+            or any(not isinstance(old[k], str) or len(old[k]) != 64
+                   or any(x not in "0123456789abcdef" for x in old[k])
+                   for k in record if k not in ("count", "version"))):
+        raise ValueError("Invalid receipt")
+    changed = sorted(k for k in record if old[k] != record[k])
+    if changed:
+        print("stale:", ", ".join(changed))
+        return 1
+    print("current", len(cases), "passing cases")
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog="Append -- and the exact test command in both modes.")
+    parser.add_argument("mode", choices=["run", "check"])
+    parser.add_argument("receipt", type=Path)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--expect", type=Path, help="reference JUnit XML for exact case selection")
+    parser.add_argument("--variant", default="")
+    parser.add_argument("--input", action="append", default=[], type=Path)
+    pos = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:pos])
+    cmd = argv[pos + 1:]
+    if not cmd or not cmd[0]:
+        parser.error("Append -- COMMAND [ARGS...]")
+    try:
+        return execute(args, cmd)
+    except (OSError, ValueError, subprocess.SubprocessError, ET.ParseError, LookupError, RecursionError) as exc:
+        print("unknown:", ascii(str(exc)), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

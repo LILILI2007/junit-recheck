@@ -1,0 +1,70 @@
+# JUnit Recheck
+
+Can you still rely on a passing test run after resuming a coding session?
+Two edits can both show up as ` M src/app.py`. Two different test
+selections can both report 43 passes. JUnit Recheck fingerprints the
+checkout around a test command and optionally compares the actual case
+identities against a known JUnit report.
+
+## Install and try
+
+Copy `junit_recheck.py` outside the project. Requires Python 3.9+ and Git
+on PATH. No runtime packages. Use a trusted, committed Git checkout and
+start at its root. This example assumes pytest is installed in your
+project environment. Choose two new, writable paths outside the checkout.
+
+```sh
+python -I -B ../junit_recheck.py run ../run1.json --report ../run1.xml --variant debug -- python -B -m pytest -p no:cacheprovider --junitxml=../run1.xml
+python -I -B ../junit_recheck.py check ../run1.json --report ../run1.xml --variant debug -- python -B -m pytest -p no:cacheprovider --junitxml=../run1.xml
+```
+
+* `run` executes the command after `--` once. Configure your runner to
+  write the specified XML itself. A zero exit, unchanged inputs and a
+  passing report are required. Use fresh filenames even after a failed run.
+* `check` takes the same arguments and never executes the test command.
+  It reads Git state and local files. Changing even one command argument
+  invalidates the receipt. Exit 0 means recorded or current, 1 means a
+  failed command, changed inputs, report drift or roster mismatch, and
+  2 means unknown (including missing, rejected or nonpassing XML) or
+  usage error. Only accept 0.
+* Set `--variant` to a meaningful build or environment identifier.
+  Repeat `--input FILE` before `--` in the same order to include ignored
+  or external regular files such as a generated config.
+
+To require the same tests in a **new** run, supply a trusted reference
+from the intended selection. Repeat this option when checking that receipt.
+
+```sh
+python -I -B ../junit_recheck.py run ../run2.json --report ../run2.xml --expect ../run1.xml --variant debug -- python -B -m pytest -p no:cacheprovider --junitxml=../run2.xml
+```
+
+Reference order, timing and outcome do not matter. The set of
+`(classname, name)` pairs must match exactly. For example, replacing one
+test with another prints `stale: missing 1 extra 1`. Without a reference,
+a successful subset can pass. The tool cannot infer the intended suite.
+
+## Scope
+
+* HEAD, checkout location, staged entries, tracked working files (including
+  deletions) and nonignored untracked files contribute to the snapshot.
+  Reads file bytes and modes, so cost scales with checkout size. Keep build
+  output ignored or outside. Use ordinary files and directories, a normal
+  Git environment and a quiet filesystem. Avoid links, submodules, nested
+  repos, conflicts, sparse checkouts and special index flags.
+* The supported JUnit subset uses UTF-8, up to 16 MiB, no DTD or namespaces,
+  nested `testsuites` and `testsuite` elements, unique
+  nonempty case names within each class and consistent suite test counts
+  when present. Skips, failures, errors and unknown case children are
+  rejected for new results. Tested with pytest. Other dialects may differ.
+* This is a local consistency check. Receipts are unsigned. Trust the
+  command, Git configuration, reference, receipt and report. Changes
+  reverted between snapshots, external services, executable resolution,
+  environment variables and ignored dependencies can escape detection.
+  Rerun when in doubt. The receipt stores hashes, format version and case
+  count. Hashes can be guessed from small input sets. Console output,
+  commands and XML may expose sensitive data. Keep artifacts private.
+
+## Development
+
+Run `python -B -m unittest -v` in this tool's directory. Tests create
+temporary Git repositories. MIT licensed.
