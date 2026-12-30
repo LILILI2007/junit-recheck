@@ -12,6 +12,45 @@ PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
 
 
+class DuplicateTests(unittest.TestCase):
+    def check_reports(self, code, *reports, options=()):
+        with tempfile.TemporaryDirectory() as folder:
+            args = PY + [str(TOOL), "duplicates", *options]
+            for i, body in enumerate(reports):
+                path = Path(folder) / f"PRIVATE{i}.xml"
+                if body is not None:
+                    path.write_bytes(body.encode())
+                args.append(str(path))
+            result = subprocess.run(args, capture_output=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertNotIn(b"PRIVATE", result.stdout + result.stderr)
+            if code == 2:
+                self.assertFalse(result.stdout)
+                self.assertIn(b"report 3", result.stderr)
+            else:
+                return json.loads(result.stdout)
+
+    def test_multiple_occurrences(self):
+        entry = '<testcase name="PRIVATE&amp;汉"><failure>PRIVATE</failure></testcase>'
+        first = '<testsuite>\n' + entry + '\n' + entry + '</testsuite>'
+        last = '<testsuites><testsuite><testcase name="PRIVATE&#38;汉" classname="">' \
+               '<skipped/></testcase></testsuite></testsuites>'
+        result = self.check_reports(1, first, last)
+        start = dict(report=1, line=2, case=1)
+        self.assertEqual(result, dict(key="classname+name", cases=3, unique=1, duplicates=[
+            dict(first=start, repeat=dict(report=1, line=3, case=2)),
+            dict(first=start, repeat=dict(report=2, line=1, case=1))]))
+
+    def test_name_only(self):
+        pair = XML, XML.replace('"x"', '"PRIVATE"')
+        self.assertEqual(self.check_reports(0, *pair)["unique"], 2)
+        self.assertEqual(self.check_reports(1, *pair, options=("--name-only",))["unique"], 1)
+
+    def test_no_partial_result(self):
+        for bad in (None, XML[:-2], XML.replace("one", " "), "<!DOCTYPE testsuite>" + XML):
+            self.check_reports(2, XML, XML, bad)
+
+
 class SizeTests(unittest.TestCase):
     def measure(self, body, *args, code=0):
         with tempfile.TemporaryDirectory() as folder:

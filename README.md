@@ -115,6 +115,35 @@ from an unmarked unexpected pass. This command checks recorded outcomes
 only. The receipt and inventory commands still require clean results,
 including zero skips in both `skips` and `skipped` suite counters.
 
+## Locate duplicate tests before upload
+
+If your dashboard shows fewer tests than the runner, check for
+[duplicate names](https://docs.gitlab.com/ci/testing/unit_test_reports/).
+Run both comparisons when the dashboard's identity rules are unclear.
+
+```sh
+python -I -B ../junit_recheck.py duplicates a.xml b.xml
+python -I -B ../junit_recheck.py duplicates --name-only a.xml b.xml
+```
+
+By default, exact XML-decoded `(classname, name)` pairs are compared.
+Missing class names count as empty strings. The second command ignores
+classes. Both include failed, skipped and repeated attempts, even within
+one file. Neither models every dashboard's grouping rules.
+
+JSON gives the comparison key, total cases, unique count and duplicates.
+Each repeat points back to its first occurrence. For example,
+`{"report":2,"case":7,"line":18}` means the seventh testcase in the
+second input starts on line 18. Use the case number for single-line XML.
+Check for repeated uploads or include parameter IDs in generated test
+names. Paths, names and logs are omitted from results.
+
+Exit 0 means distinct, 1 means repeats and 2 means invalid input or usage.
+No partial JSON is emitted. Each file has the same input restrictions as
+`sizes` below and every testcase needs a nonblank name. Memory grows
+with distinct keys and repeat locations. Use trusted reports. This
+diagnostic does not certify passing outcomes or complete coverage.
+
 ## Find oversized fields before uploading XML
 
 A verbose failure can put an entire diff in a single message attribute

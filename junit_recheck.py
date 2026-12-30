@@ -321,8 +321,8 @@ def skips(argv):
     return int(bool(added or changed))
 
 
-def measure_report(path):
-    """Stream a diagnostic report without retaining case names or output."""
+def measure_report(path, visit_case=None):
+    """Stream a diagnostic report, optionally visiting testcase start tags."""
     limit = 128 * 1024 * 1024
     if regular(path).st_size > limit:
         raise ValueError
@@ -353,6 +353,8 @@ def measure_report(path):
         if tag == "testcase":
             cases += 1
             case = cases
+            if visit_case is not None:
+                visit_case(attrs, case, parser.CurrentLineNumber)
         label = tag if tag in labels else "other"
         stack.append([label, case, 0])
         for key, value in attrs.items():
@@ -387,6 +389,37 @@ def measure_report(path):
     return dict(report_bytes=total, cases=cases, peaks=peaks)
 
 
+def duplicates(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py duplicates", allow_abbrev=False,
+                                     description="Locate repeated test identities across XML reports.")
+    parser.add_argument("reports", nargs="+", type=Path)
+    parser.add_argument("--name-only", action="store_true", help="ignore classname")
+    args = parser.parse_args(argv)
+    seen = {}
+    repeats = []
+
+    def visit(attrs, case, line):
+        name = attrs.get("name", "")
+        if not name.strip():
+            raise ValueError
+        key = name if args.name_only else (attrs.get("classname", ""), name)
+        here = dict(report=index, case=case, line=line)
+        if key in seen:
+            repeats.append(dict(first=seen[key], repeat=here))
+        else:
+            seen[key] = here
+
+    for index, path in enumerate(args.reports, 1):
+        try:
+            measure_report(path, visit)
+        except (OSError, ValueError, expat.ExpatError, LookupError, OverflowError):
+            print(f"Cannot inspect report {index}. Check XML, size and case names.", file=sys.stderr)
+            return 2
+    print(json.dumps(dict(key="name" if args.name_only else "classname+name",
+                          cases=len(seen) + len(repeats), unique=len(seen), duplicates=repeats)))
+    return int(bool(repeats))
+
+
 def sizes(argv):
     parser = argparse.ArgumentParser(prog="junit_recheck.py sizes", allow_abbrev=False,
                                      description="Measure JUnit payloads without showing values.")
@@ -412,7 +445,8 @@ def sizes(argv):
 
 
 def main(argv):
-    commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes}
+    commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes,
+                "duplicates": duplicates}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -421,7 +455,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See inventory, retries, skips or sizes with --help")
+                                            "See inventory, retries, skips, duplicates or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
