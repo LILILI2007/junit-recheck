@@ -12,6 +12,42 @@ PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
 
 
+class CharacterTests(unittest.TestCase):
+    def check(self, data, status):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "PRIVATE.xml"
+            path.write_bytes(data)
+            p = subprocess.run(PY + [TOOL, "characters", path], capture_output=True)
+            self.assertEqual(p.returncode, status, p.stderr)
+            self.assertNotIn(b"PRIVATE", p.stdout + p.stderr)
+            self.assertEqual(path.read_bytes(), data)
+            if status != 2:
+                return json.loads(p.stdout)
+
+    def test_valid(self):
+        xml = XML.replace("one", "PRIVATE\t\r\n\u007f\ufffd\U0001f600")
+        data = xml.encode("utf-8-sig")
+        self.assertEqual(self.check(data, 0), dict(report_bytes=len(data), counts={}, examples=[]))
+
+    def test_counts(self):
+        data = b"PRIVATE\r\n\x1b[31m\x00" + b"\x0b" * 23
+        result = self.check(data, 1)
+        self.assertEqual(result["counts"], {"U+001B": 1, "U+0000": 1, "U+000B": 23})
+        self.assertEqual(len(result["examples"]), 20)
+        self.assertEqual(result["examples"][0], {"offset": 9, "code": "U+001B"})
+
+    def test_split(self):
+        data = b"x" * 65535 + "\uffff\ufffeé\x08".encode()
+        result = self.check(data, 1)
+        self.assertEqual([x["offset"] for x in result["examples"]], [65535, 65538, 65543])
+        self.assertEqual(result["counts"], {"U+FFFE": 1, "U+FFFF": 1, "U+0008": 1})
+
+    def test_invalid_input(self):
+        for data in [b"", b"PRIVATE", b"\x00\xe2", b"\xff", b"<a/>",
+                     XML.replace("one", "&#27;").encode()]:
+            self.check(data, 2)
+
+
 class AttachmentTests(unittest.TestCase):
     def check(self, code, body, *flags):
         with tempfile.TemporaryDirectory() as folder:

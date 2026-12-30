@@ -209,6 +209,38 @@ are counted. Literal examples can trigger findings. File existence uses
 local filesystem case rules. No attachment contents are opened, and
 the check cannot verify upload, readability, or the test outcome.
 
+## Find forbidden characters when XML parsing fails
+
+Colorized failure messages can make a JUnit report unreadable. See
+[Node #67155](https://github.com/nodejs/node/issues/67155) and
+[Cucumber Ruby #1933](https://github.com/cucumber/cucumber-ruby/issues/1933).
+Run this read-only diagnostic before uploading.
+
+~~~sh
+python junit_recheck.py characters report.xml
+~~~
+
+JSON gives `report_bytes`, counts by Unicode code point and up to 20
+examples with zero-based UTF-8 byte offsets from the beginning of the
+file, including any BOM. No filenames, test names or text excerpts
+appear in the report. For example, `U+001B` is ESC. On Node 24.18.0 a
+failing deep equality assertion produced literal ESC characters with
+`FORCE_COLOR=1`. Setting `FORCE_COLOR=0` for that test process produced
+parseable XML. Rerun the tests and check the new file.
+
+* Exit 1 identifies literal characters forbidden by
+  [XML 1.0](https://www.w3.org/TR/REC-xml/#charsets). The scanner can
+  diagnose malformed files and skips structural parsing in this case.
+* Exit 0 means no such characters and a successful parse using the
+  structural checks and limits of `sizes` below. Failing tests can pass
+  this check.
+* Exit 2 indicates an input or usage error, including invalid UTF-8 or
+  other parse errors such as illegal numeric character references.
+
+Use a finished, trusted UTF-8 report up to 128 MiB. Other encodings
+can be misidentified as control characters. A clean character scan
+does not certify test results or validate the entire JUnit schema.
+
 ## Find oversized fields before uploading XML
 
 A verbose failure can put an entire diff in a single message attribute

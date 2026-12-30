@@ -587,6 +587,57 @@ def attachments(argv):
     return int(bool(findings))
 
 
+def scan_characters(path):
+    """Count literal XML 1.0 exclusions before an XML parser can stop at the first."""
+    import codecs
+    from collections import Counter
+
+    limit = 128 * 1024 * 1024
+    if regular(path).st_size > limit:
+        raise ValueError
+    forbidden = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    counts = Counter()
+    examples = []
+    total = 0
+    with path.open("rb") as stream:
+        while True:
+            data = stream.read(65536)
+            start = total - len(decoder.getstate()[0])
+            total += len(data)
+            if total > limit:
+                raise ValueError
+            text = decoder.decode(data, final=not data)
+            if not data:
+                break
+            counts.update(forbidden.findall(text))
+            if len(examples) < 20:
+                for match in forbidden.finditer(text):
+                    offset = start + len(text[:match.start()].encode("utf-8"))
+                    examples.append(dict(offset=offset, code=f"U+{ord(match[0]):04X}"))
+                    if len(examples) == 20:
+                        break
+    return dict(report_bytes=total, examples=examples,
+                counts={f"U+{ord(key):04X}": n for key, n in counts.items()})
+
+
+def characters(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py characters", allow_abbrev=False,
+                                     description="Locate forbidden literal XML 1.0 characters")
+    parser.add_argument("report", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        result = scan_characters(args.report)
+        if not result["counts"]:
+            measure_report(args.report)
+    except (OSError, ValueError, expat.ExpatError, LookupError, OverflowError):
+        print("Cannot check input. Check UTF-8, JUnit structure and limits.", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return int(bool(result["counts"]))
+
+
+
 def sizes(argv):
     parser = argparse.ArgumentParser(prog="junit_recheck.py sizes", allow_abbrev=False,
                                      description="Measure JUnit payloads without showing values.")
@@ -613,7 +664,8 @@ def sizes(argv):
 
 def main(argv):
     commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes,
-                "duplicates": duplicates, "timings": timings, "attachments": attachments}
+                "duplicates": duplicates, "timings": timings, "attachments": attachments,
+                "characters": characters}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -622,7 +674,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See inventory, retries, skips, duplicates, timings, attachments or sizes with --help")
+                                            "See inventory, retries, skips, duplicates, timings, attachments, characters or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
