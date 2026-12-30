@@ -115,6 +115,42 @@ from an unmarked unexpected pass. This command checks recorded outcomes
 only. The receipt and inventory commands still require clean results,
 including zero skips in both `skips` and `skipped` suite counters.
 
+## Find oversized fields before uploading XML
+
+A verbose failure can put an entire diff in a single message attribute
+([pytest issue 12223](https://github.com/pytest-dev/pytest/issues/12223)).
+Use this independent diagnostic on passing or failing reports.
+
+```sh
+python junit_recheck.py sizes report.xml --max-field-bytes 10000000 --max-report-bytes 30000000
+```
+
+Both limits are optional examples. Choose them for your consumer. In a
+local lxml 6.2.1 test with libxml2 2.11.9, a 10,000,001-byte ASCII message
+failed to parse while 9,999,999 bytes worked. Text content and attributes
+can have different limits.
+
+JSON includes raw `report_bytes`, the number of `cases`, and `peaks`.
+For example, `"failure@message": {"bytes": 12000000, "case": 3}` points
+to the third testcase in document order. Reduce assertion verbosity for
+large messages or adjust log capture for large `system-out.text` values.
+Case numbers start at one. A null case indicates a field outside a case.
+Names, messages, paths and log contents are omitted. Unrecognized labels
+are grouped under `other`.
+
+Field sizes count UTF-8 bytes after XML decoding and normalization.
+Each attribute is measured separately. Direct text pieces in one element
+are summed, including whitespace, excluding child contents. Repeated
+elements contribute their largest individual size. Exit 1 means at
+least one limit was exceeded (see `exceeded`), 0 means none and 2 means
+invalid input or usage. No files are modified.
+
+This command streams trusted, DTD-free UTF-8 reports up to 128 MiB,
+with at most 256 levels, no namespaces, a suite root and at least one
+testcase. A single large attribute can still use substantial memory.
+It does not validate outcomes, suite counts, the full schema or parser
+compatibility. The stricter evidence checks below remain separate.
+
 ## Scope
 
 * HEAD, checkout location, staged entries, tracked working files (including

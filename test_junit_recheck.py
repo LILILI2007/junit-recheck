@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,57 @@ from junit_recheck import xml_report
 TOOL = Path(__file__).resolve().with_name("junit_recheck.py")
 PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
+
+
+class SizeTests(unittest.TestCase):
+    def measure(self, body, *args, code=0):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "PRIVATE.xml"
+            path.write_bytes(body.encode())
+            result = subprocess.run(PY + [str(TOOL), "sizes", str(path), *args],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertNotIn(b"PRIVATE", result.stdout + result.stderr)
+            if code == 2:
+                self.assertEqual(result.stdout, b"")
+                return
+            output = json.loads(result.stdout)
+            self.assertEqual(output["report_bytes"], len(body.encode()))
+            return output
+
+    def test_decoded_bytes_and_numbering(self):
+        body = ('<testsuites><testsuite><testcase name="a"/><testcase name="b">'
+                '<failure message="&amp;&#x1f680;">x<![CDATA[ab]]>c</failure>'
+                '</testcase></testsuite></testsuites>')
+        stats = self.measure(body, "--max-field-bytes", "4", code=1)
+        self.assertEqual(stats["cases"], 2)
+        self.assertEqual(stats["peaks"]["failure@message"], dict(case=2, bytes=5))
+        self.assertEqual(stats["peaks"]["failure.text"]["bytes"], 4)
+        self.assertEqual(stats["exceeded"], ["failure@message"])
+
+    def test_report_limit(self):
+        self.measure(XML, "--max-report-bytes", str(len(XML)))
+        stats = self.measure(XML, "--max-report-bytes", "0", code=1)
+        self.assertEqual(stats["exceeded"], ["report_bytes"])
+        self.measure(XML, "--max-field-bytes", "-1", code=2)
+
+    def test_chunks_and_repeated_output(self):
+        body = ('<testsuite><testcase><system-out>' + 'x' * 600000
+                + '</system-out><system-out>more</system-out></testcase></testsuite>')
+        result = self.measure(body, "--max-field-bytes", "600000")
+        self.assertEqual(result["peaks"]["system-out.text"]["bytes"], 600000)
+
+    def test_redaction(self):
+        result = self.measure('<testsuite><PRIVATE PRIVATE="PRIVATE">PRIVATE</PRIVATE>'
+                              '<testcase name="PRIVATE"/></testsuite>')
+        self.assertEqual(result["peaks"]["other@other"], dict(case=None, bytes=7))
+
+    def test_invalid(self):
+        for body in ("<PRIVATE/>", "<testsuite/>", XML[:-1], "<!DOCTYPE testsuite>" + XML,
+                     '<?xml version="1.0" encoding="latin1"?>' + XML,
+                     XML.replace("testcase", 'testcase xmlns="PRIVATE"'),
+                     "<testsuite>" * 257 + XML + "</testsuite>" * 257):
+            self.measure(body, code=2)
 
 
 class Tests(unittest.TestCase):

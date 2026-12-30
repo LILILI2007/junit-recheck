@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 
 def digest(value):
@@ -320,8 +321,98 @@ def skips(argv):
     return int(bool(added or changed))
 
 
+def measure_report(path):
+    """Stream a diagnostic report without retaining case names or output."""
+    limit = 128 * 1024 * 1024
+    if regular(path).st_size > limit:
+        raise ValueError
+    labels = {"failure", "error", "system-out", "system-err", "skipped", "property",
+              "testsuites", "testsuite", "testcase"}
+    stack = []
+    peaks = {}
+    cases = 0
+
+    def record(label, case, size):
+        if label not in peaks or size > peaks[label]["bytes"]:
+            peaks[label] = {"case": case, "bytes": size}
+
+    def reject(*args):
+        raise ValueError
+
+    def declaration(version, encoding, standalone):
+        if encoding and encoding.lower() not in ("utf-8", "utf8"):
+            raise ValueError
+
+    def start(tag, attrs):
+        nonlocal cases
+        if not stack and tag not in ("testsuite", "testsuites"):
+            raise ValueError
+        if len(stack) >= 256 or ":" in tag or any(":" in k or k == "xmlns" for k in attrs):
+            raise ValueError
+        case = stack[-1][1] if stack else None
+        if tag == "testcase":
+            cases += 1
+            case = cases
+        label = tag if tag in labels else "other"
+        stack.append([label, case, 0])
+        for key, value in attrs.items():
+            field = key if key in ("message", "value", "name", "classname") else "other"
+            record(label + "@" + field, case, len(value.encode()))
+
+    def data(text):
+        if stack:
+            stack[-1][2] += len(text.encode())
+
+    def end(tag):
+        label, case, count = stack.pop()
+        if count:
+            record(label + ".text", case, count)
+
+    parser = expat.ParserCreate("UTF-8")
+    parser.XmlDeclHandler = declaration
+    parser.StartDoctypeDeclHandler = reject
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = data
+    parser.EndElementHandler = end
+    total = 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(262144), b""):
+            total += len(chunk)
+            if total > limit or b"\x00" in chunk:
+                raise ValueError
+            parser.Parse(chunk, False)
+    parser.Parse(b"", True)
+    if not cases:
+        raise ValueError
+    return dict(report_bytes=total, cases=cases, peaks=peaks)
+
+
+def sizes(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py sizes", allow_abbrev=False,
+                                     description="Measure JUnit payloads without showing values.")
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--max-report-bytes", type=int)
+    parser.add_argument("--max-field-bytes", type=int)
+    args = parser.parse_args(argv)
+    if any(n is not None and n < 0 for n in (args.max_report_bytes, args.max_field_bytes)):
+        parser.error("byte limits must be nonnegative")
+    try:
+        result = measure_report(args.report)
+    except (OSError, ValueError, expat.ExpatError, LookupError, OverflowError):
+        print("Cannot measure report. Check format and size.", file=sys.stderr)
+        return 2
+    exceeded = []
+    if args.max_report_bytes is not None and result["report_bytes"] > args.max_report_bytes:
+        exceeded.append("report_bytes")
+    if args.max_field_bytes is not None:
+        exceeded.extend(sorted(k for k, v in result["peaks"].items()
+                               if v["bytes"] > args.max_field_bytes))
+    print(json.dumps(dict(result, exceeded=exceeded), sort_keys=True))
+    return int(bool(exceeded))
+
+
 def main(argv):
-    commands = {"inventory": inventory, "retries": retries, "skips": skips}
+    commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -330,7 +421,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See also inventory --help, retries --help, skips --help")
+                                            "See inventory, retries, skips or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
