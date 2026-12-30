@@ -115,6 +115,43 @@ from an unmarked unexpected pass. This command checks recorded outcomes
 only. The receipt and inventory commands still require clean results,
 including zero skips in both `skips` and `skipped` suite counters.
 
+## Check timing data before splitting by filename
+
+If a split falls back to name-based weights, check whether the XML can
+be matched to your input. See the [CircleCI requirements](https://circleci.com/docs/guides/optimize/parallelism-faster-jobs/)
+and this [pytest example](https://github.com/circleci/circleci-docs/issues/8025).
+
+```sh
+python junit_recheck.py timings shard1.xml shard2.xml --files split-input.txt
+python junit_recheck.py timings report.xml
+```
+
+Supply the same filenames you give the splitter, one per line in UTF-8
+(LF or CRLF, optional BOM, 16 MiB maximum, no blanks or duplicates).
+Include all corresponding reports in one invocation. The tool compares
+exact strings, so `./test_a.py` and `test_a.py` differ. It never opens
+the paths listed inside the manifest or XML. Omit `--files` to check
+attributes alone.
+
+* Each testcase needs a nonblank `file` or, when omitted, a file on
+  its immediate testsuite. A blank override fails. The case also needs
+  finite nonnegative decimal seconds in `time`. Zero is accepted.
+* JSON counts every testcase, including skips and failures. `usable`
+  counts cases satisfying both checks. One case can have two issues.
+  `samples` locates the first 50 affected cases by one-based report
+  number, case within that report and XML line.
+* `absent_files` counts manifest entries never referenced, even across
+  shards. `absent_lines` lists their first 50 line numbers. A case with
+  invalid time still counts as a reference.
+* Exit 0 means the checks passed, 1 indicates gaps, 2 indicates invalid
+  input. Use regular UTF-8 JUnit files up to 128 MiB each with at least
+  one case, no DTD or namespaces. This checks local data only. It cannot
+  establish whether a CI service stored or used historical timings.
+
+With pytest 9.2.0 we observed missing file attributes under xunit2.
+Try `python -m pytest -o junit_family=xunit1 --junitxml=report.xml`
+if your other report consumers support that format.
+
 ## Locate duplicate tests before upload
 
 If your dashboard shows fewer tests than the runner, check for

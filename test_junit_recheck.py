@@ -12,6 +12,63 @@ PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
 
 
+class TimingTests(unittest.TestCase):
+    def inspect(self, code, *docs, files=None):
+        with tempfile.TemporaryDirectory() as folder:
+            args = PY + [str(TOOL), "timings"]
+            if files is not None:
+                manifest = Path(folder) / "PRIVATE.txt"
+                manifest.write_bytes(files)
+                args.extend(["--files", str(manifest)])
+            for index, text in enumerate(docs):
+                path = Path(folder) / f"PRIVATE-{index}.xml"
+                path.write_bytes(text.encode())
+                args.append(str(path))
+            proc = subprocess.run(args, capture_output=True)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            self.assertNotIn(b"PRIVATE", proc.stdout + proc.stderr)
+            if code == 2:
+                self.assertFalse(proc.stdout)
+            else:
+                return json.loads(proc.stdout)
+
+    def test_suite_and_overrides(self):
+        doc = ('<testsuite file="PRIVATE"><testcase time="0"/>'
+               '<testsuite file="b"><testcase time=".2"/></testsuite>'
+               '<testcase time="1e-4"/><testcase file="c &amp; d" time="12.5"/></testsuite>')
+        result = self.inspect(0, doc, files=b"\xef\xbb\xbfPRIVATE\r\nb\r\nc & d\r\n")
+        self.assertEqual(result["usable"], 4)
+        self.assertEqual(result["samples"], [])
+
+    def test_missing_and_different_paths(self):
+        doc = '<testsuite>\n<testcase file="./PRIVATE" time="NaN"/></testsuite>'
+        result = self.inspect(1, XML, doc, files=b"PRIVATE")
+        self.assertEqual(result["absent_lines"], [1])
+        self.assertEqual(result["samples"][1], dict(report=2, case=1, line=2,
+                                                    issues=["unexpected_file", "invalid_time"]))
+        self.assertEqual(result["samples"][0]["issues"], ["missing_file", "missing_time"])
+
+    def test_no_inheritance_across_nested_suites(self):
+        doc = ('<testsuite file="a"><testsuite><testcase time="0"/></testsuite>'
+               '<testcase file=" " time="0"/></testsuite>')
+        self.assertEqual(self.inspect(1, doc)["counts"]["missing_file"], 2)
+
+    def test_bad_numbers_and_limits(self):
+        values = ["-1", "inf", "1e999", "1_0", "1s", "1:00"] * 10
+        doc = '<testsuite file="a">' + ''.join(f'<testcase time="{v}"/>' for v in values) + '</testsuite>'
+        result = self.inspect(1, doc, files=b"a\n" + b"".join(f"{i}\n".encode() for i in range(55)))
+        self.assertEqual(result["counts"]["invalid_time"], 60)
+        self.assertEqual(result["absent_files"], 55)
+        self.assertEqual(len(result["absent_lines"]), 50)
+        self.assertEqual(len(result["samples"]), 50)
+
+    def test_invalid_inputs(self):
+        for manifest in (b"", b"a\na", b"a\n\n", b"\xff", b"a\0b"):
+            self.inspect(2, XML, files=manifest)
+        for doc in ("<testsuites><testcase/></testsuites>", "<testsuite/>", "<PRIVATE"):
+            self.inspect(2, XML, doc)
+
+
 class DuplicateTests(unittest.TestCase):
     def check_reports(self, code, *reports, options=()):
         with tempfile.TemporaryDirectory() as folder:

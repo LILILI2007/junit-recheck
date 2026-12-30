@@ -2,8 +2,10 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -321,7 +323,7 @@ def skips(argv):
     return int(bool(added or changed))
 
 
-def measure_report(path, visit_case=None):
+def measure_report(path, visit_case=None, *, visit_timing=None):
     """Stream a diagnostic report, optionally visiting testcase start tags."""
     limit = 128 * 1024 * 1024
     if regular(path).st_size > limit:
@@ -350,13 +352,20 @@ def measure_report(path, visit_case=None):
         if len(stack) >= 256 or ":" in tag or any(":" in k or k == "xmlns" for k in attrs):
             raise ValueError
         case = stack[-1][1] if stack else None
+        suite_file = stack[-1][3] if stack else ""
+        if tag == "testsuite":
+            suite_file = attrs.get("file", "")
         if tag == "testcase":
+            if visit_timing is not None and (not stack or stack[-1][0] != "testsuite"):
+                raise ValueError
             cases += 1
             case = cases
+            if visit_timing is not None:
+                visit_timing(attrs, case, parser.CurrentLineNumber, suite_file)
             if visit_case is not None:
                 visit_case(attrs, case, parser.CurrentLineNumber)
         label = tag if tag in labels else "other"
-        stack.append([label, case, 0])
+        stack.append([label, case, 0, suite_file])
         for key, value in attrs.items():
             field = key if key in ("message", "value", "name", "classname") else "other"
             record(label + "@" + field, case, len(value.encode()))
@@ -366,7 +375,7 @@ def measure_report(path, visit_case=None):
             stack[-1][2] += len(text.encode())
 
     def end(tag):
-        label, case, count = stack.pop()
+        label, case, count, _ = stack.pop()
         if count:
             record(label + ".text", case, count)
 
@@ -387,6 +396,74 @@ def measure_report(path, visit_case=None):
     if not cases:
         raise ValueError
     return dict(report_bytes=total, cases=cases, peaks=peaks)
+
+
+def timings(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py timings", allow_abbrev=False,
+                                     description="Check JUnit timing data against split input files.")
+    parser.add_argument("reports", nargs="+", type=Path)
+    parser.add_argument("--files", type=Path, help="UTF-8 manifest, one exact path per line")
+    args = parser.parse_args(argv)
+    expected = {}
+    if args.files is not None:
+        try:
+            limit = 16 * 1024 * 1024
+            if regular(args.files).st_size > limit:
+                raise ValueError
+            with args.files.open("rb") as stream:
+                data = stream.read(limit + 1)
+            if len(data) > limit or b"\0" in data:
+                raise ValueError
+            lines = data.decode("utf-8-sig").replace("\r\n", "\n").removesuffix("\n").split("\n")
+            for number, name in enumerate(lines, 1):
+                if not name.strip() or "\r" in name or name in expected:
+                    raise ValueError
+                expected[name] = number
+        except (ValueError, OSError):
+            print("Cannot read file list. Check size, encoding, blanks and duplicates.", file=sys.stderr)
+            return 2
+
+    seen = set()
+    samples = []
+    counts = dict(missing_file=0, unexpected_file=0, missing_time=0, invalid_time=0)
+    cases = usable = 0
+
+    def visit(attrs, case, line, suite_file):
+        nonlocal cases, usable
+        cases += 1
+        issues = []
+        name = attrs.get("file", suite_file)
+        if not name.strip():
+            issues.append("missing_file")
+        elif expected and name not in expected:
+            issues.append("unexpected_file")
+        elif expected:
+            seen.add(name)
+        duration = attrs.get("time", "").strip()
+        if not duration:
+            issues.append("missing_time")
+        elif (not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", duration)
+              or not math.isfinite(float(duration))):
+            issues.append("invalid_time")
+        if not issues:
+            usable += 1
+        else:
+            for key in issues:
+                counts[key] += 1
+            if len(samples) < 50:
+                samples.append(dict(report=index, case=case, line=line, issues=issues))
+
+    for index, path in enumerate(args.reports, 1):
+        try:
+            measure_report(path, visit_timing=visit)
+        except (OSError, ValueError, expat.ExpatError, LookupError, OverflowError):
+            print(f"Cannot inspect report {index}. Check XML and size.", file=sys.stderr)
+            return 2
+    absent = [number for name, number in expected.items() if name not in seen]
+    print(json.dumps(dict(cases=cases, usable=usable, counts=counts, samples=samples,
+                          expected_files=len(expected), absent_files=len(absent),
+                          absent_lines=absent[:50])))
+    return int(usable != cases or bool(absent))
 
 
 def duplicates(argv):
@@ -446,7 +523,7 @@ def sizes(argv):
 
 def main(argv):
     commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes,
-                "duplicates": duplicates}
+                "duplicates": duplicates, "timings": timings}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -455,7 +532,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See inventory, retries, skips, duplicates or sizes with --help")
+                                            "See inventory, retries, skips, duplicates, timings or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
