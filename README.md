@@ -181,6 +181,34 @@ No partial JSON is emitted. Each file has the same input restrictions as
 with distinct keys and repeat locations. Use trusted reports. This
 diagnostic does not certify passing outcomes or complete coverage.
 
+## Check staged attachments before uploading test results
+
+A copied JUnit XML file can still point back to screenshots that were
+left behind. Check the unpacked staging tree on the publishing agent.
+For example, given a report in `stage/reports/` with a testcase
+`system-out` marker `[[ATTACHMENT|../results/trace.zip]]`, run
+
+```sh
+python junit_recheck.py attachments stage/reports/out.xml --root stage --require
+```
+
+This expects a regular file at `stage/results/trace.zip`. Paths start
+at the report directory, following the [Azure DevOps convention](https://devblogs.microsoft.com/devops/junit-attachments-support-for-publish-test-results/).
+Use either slash style. The default staging boundary is the report
+directory. Restore missing files and preserve the relative layout.
+Absolute paths, drives, links and paths leaving the staging root are
+flagged because they can depend on the original machine.
+
+JSON reports one-based testcase and marker positions without paths,
+case names or log text. Exit 1 means findings, including zero markers
+when `--require` is set. Exit 0 means no findings. Exit 2 means input
+or usage error. Use trusted, quiet staging trees and DTD-free UTF-8
+reports up to 16 MiB with at least one testcase and no namespaces.
+Only complete single-line markers in direct testcase system-out text
+are counted. Literal examples can trigger findings. File existence uses
+local filesystem case rules. No attachment contents are opened, and
+the check cannot verify upload, readability, or the test outcome.
+
 ## Find oversized fields before uploading XML
 
 A verbose failure can put an entire diff in a single message attribute

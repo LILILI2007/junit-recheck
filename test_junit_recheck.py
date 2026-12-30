@@ -12,6 +12,47 @@ PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
 
 
+class AttachmentTests(unittest.TestCase):
+    def check(self, code, body, *flags):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            report = root / "reports" / "PRIVATE.xml"
+            report.parent.mkdir()
+            (root / "PRIVATE file.txt").write_text("PRIVATE")
+            report.write_text(body, encoding="utf8")
+            result = subprocess.run(PY + [TOOL, "attachments", report, *flags],
+                                    cwd=root, capture_output=True)
+            self.assertNotIn(b"PRIVATE", result.stdout + result.stderr)
+            self.assertEqual(result.returncode, code)
+            if code != 2:
+                return json.loads(result.stdout)
+
+    def test_staging(self):
+        body = XML.replace("/>", r"""><system-out><![CDATA[PRIVATE
+[[ATTACHMENT|..\PRIVATE file.txt]][[ATTACHMENT|../PRIVATE file.txt]]
+]]></system-out></testcase>""")
+        self.assertEqual(self.check(0, body, "--root", ".", "--require")["checked"], 2)
+        self.assertEqual(self.check(1, body)["findings"][0]["issue"], "outside-root")
+
+    def test_paths(self):
+        paths = ["PRIVATE", "/PRIVATE", "D:PRIVATE", "..", "../../PRIVATE", "NUL", "", "../PRIVATE file.txt/../PRIVATE file.txt"]
+        markers = "".join("[[ATTACHMENT|" + p + "]]" for p in paths)
+        body = XML.replace("/>", "><system-out>" + markers + "</system-out></testcase>")
+        rows = self.check(1, body, "--root", ".")["findings"]
+        self.assertEqual([r["issue"] for r in rows], ["missing", "unsupported-path",
+                         "unsupported-path", "not-file", "outside-root", "unsupported-path",
+                         "unsupported-path", "not-directory"])
+        self.assertEqual(rows[-1]["marker"], 8)
+
+    def test_require(self):
+        body = XML.replace("</testsuite>", "<system-out>[[ATTACHMENT|PRIVATE]]</system-out></testsuite>")
+        self.assertEqual(self.check(0, body)["checked"], 0)
+        self.assertEqual(self.check(1, body, "--require")["findings"], [dict(issue="no-markers")])
+        self.check(2, "<!DOCTYPE testsuite>" + XML)
+        self.check(2, "<testsuite/>")
+        self.check(2, XML, "--root", "PRIVATE")
+
+
 class TimingTests(unittest.TestCase):
     def inspect(self, code, *docs, files=None):
         with tempfile.TemporaryDirectory() as folder:

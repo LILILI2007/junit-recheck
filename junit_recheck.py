@@ -73,7 +73,7 @@ def checkout():
                 index=hashlib.sha256(index).hexdigest(), files=digest(files))
 
 
-def xml_report(path, require_pass, attempts=None, *, skips=None):
+def suite_root(path):
     regular(path)
     with path.open("rb") as stream:
         data = stream.read(16777217)
@@ -82,6 +82,11 @@ def xml_report(path, require_pass, attempts=None, *, skips=None):
     root = ET.fromstring(data.decode("utf-8-sig"))
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("Expected a JUnit suite")
+    return root, data
+
+
+def xml_report(path, require_pass, attempts=None, *, skips=None):
+    root, data = suite_root(path)
     cases = set()
     pending = [(root, None, 0)]
     counters = ("errors", "failures", "disabled")
@@ -497,6 +502,91 @@ def duplicates(argv):
     return int(bool(repeats))
 
 
+def attachment_issue(root, base, name):
+    parts = list(base.parts)
+    name = name.replace("\\", "/")
+    if not name or name.startswith("/") or ":" in name or name.endswith("/"):
+        return "unsupported-path"
+    target = root / base
+    for part in name.split("/"):
+        if not target.is_dir():
+            return "not-directory"
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return "outside-root"
+            parts.pop()
+            target = target.parent
+            continue
+        if part.endswith((" ", ".")) or re.fullmatch(
+                r"(?i)(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?", part):
+            return "unsupported-path"
+        target = target / part
+        parts.append(part)
+        try:
+            info = target.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing"
+        except OSError:
+            return "unreadable"
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            return "link"
+    if not target.is_file():
+        return "not-file"
+    return None
+
+
+def marker_paths(text):
+    prefix = "[[ATTACHMENT|"
+    for line in text.split("\n"):
+        start = 0
+        while True:
+            pos = line.find(prefix, start)
+            if pos < 0:
+                break
+            pos += len(prefix)
+            end = line.find("]]", pos)
+            if end < 0:
+                break
+            yield line[pos:end]
+            start = end + 2
+
+
+def attachments(argv):
+    parser = argparse.ArgumentParser(prog="junit_recheck.py attachments", allow_abbrev=False,
+                                     description="Check relative JUnit attachment markers in a staged tree.")
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--root", type=Path, help="staging root (default: report directory)")
+    parser.add_argument("--require", action="store_true", help="fail if no markers are present")
+    args = parser.parse_args(argv)
+    try:
+        root = (args.root or args.report.parent).resolve(strict=True)
+        base = args.report.parent.resolve(strict=True).relative_to(root)
+        suite = suite_root(args.report)[0]
+        findings = []
+        checked = 0
+        cases = 0
+        for cases, case in enumerate(suite.iter("testcase"), 1):
+            marker = 0
+            for out in case.findall("system-out"):
+                for name in marker_paths(out.text or ""):
+                    marker += 1
+                    checked += 1
+                    issue = attachment_issue(root, base, name)
+                    if issue:
+                        findings.append(dict(case=cases, marker=marker, issue=issue))
+        if not cases:
+            raise ValueError
+    except (OSError, ValueError, RuntimeError, LookupError, ET.ParseError):
+        print("Cannot inspect report. Check XML and staging root.", file=sys.stderr)
+        return 2
+    if args.require and not checked:
+        findings.append(dict(issue="no-markers"))
+    print(json.dumps(dict(cases=cases, checked=checked, findings=findings)))
+    return int(bool(findings))
+
+
 def sizes(argv):
     parser = argparse.ArgumentParser(prog="junit_recheck.py sizes", allow_abbrev=False,
                                      description="Measure JUnit payloads without showing values.")
@@ -523,7 +613,7 @@ def sizes(argv):
 
 def main(argv):
     commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes,
-                "duplicates": duplicates, "timings": timings}
+                "duplicates": duplicates, "timings": timings, "attachments": attachments}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -532,7 +622,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See inventory, retries, skips, duplicates, timings or sizes with --help")
+                                            "See inventory, retries, skips, duplicates, timings, attachments or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)
