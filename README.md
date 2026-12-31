@@ -241,6 +241,36 @@ Use a finished, trusted UTF-8 report up to 128 MiB. Other encodings
 can be misidentified as control characters. A clean character scan
 does not certify test results or validate the entire JUnit schema.
 
+## Reconcile suite counters with test cases
+
+When a dashboard reports two tests for a single case, check the XML first.
+For example, a passing call followed by a teardown error can produce
+`tests="2"` and just one testcase ([pytest issue 3850](https://github.com/pytest-dev/pytest/issues/3850)).
+
+```sh
+python junit_recheck.py counts results.xml
+```
+
+The JSON `totals` count testcase elements, including retries represented
+as separate cases. Each case contributes at most once to each of errors,
+failures and skipped based on direct error, failure and skipped children.
+Categories may overlap. Retry-specific tags and status attributes are ignored.
+
+Each testsuites or testsuite element is numbered from 1 in opening order.
+Its declared tests, errors, failures, skipped and skips (alias for skipped)
+are compared with its whole subtree. Missing attributes are ignored.
+Check `checked` for the number of comparisons, which can be zero.
+Exit 0 means no discrepancies, even if tests failed. Exit 1 reports
+`issues` and up to 50 examples in closing order with opening line, field,
+declared and observed values. Declarations outside 1 to 18 ASCII digits
+are flagged and shown as null. Some tools count phases or direct children
+instead. Review these differences before using this as a CI gate.
+
+Exit 2 indicates unreadable or unsupported XML. Use UTF-8 without DTDs
+or namespaces, at most 128 MiB and 256 levels deep. Suites must be at
+the root or directly inside other suites. Include at least one testcase,
+with each directly under a testsuite. The report is never modified.
+
 ## Locate repeated captured output
 
 A skipped test can have two identical output blocks in one report

@@ -328,6 +328,67 @@ def skips(argv):
     return int(bool(added or changed))
 
 
+class SuiteCounts:
+    """Compare each suite with the change in global counts over its subtree."""
+    fields = {"tests": "tests", "errors": "errors", "failures": "failures",
+              "skipped": "skipped", "skips": "skipped"}
+    outcomes = {"error": "errors", "failure": "failures", "skipped": "skipped"}
+
+    def __init__(self):
+        self.stack = []
+        self.totals = dict.fromkeys(self.fields.values(), 0)
+        self.results = set()
+        self.checked = self.issues = self.suites = 0
+        self.examples = []
+
+    def start(self, tag, attrs, parent, line):
+        if tag in ("testsuite", "testsuites"):
+            if parent not in (None, "testsuite", "testsuites"):
+                raise ValueError
+            self.suites += 1
+            declared = {k: attrs[k] for k in self.fields if k in attrs}
+            self.stack.append((self.suites, line, declared, self.totals.copy()))
+        elif tag == "testcase":
+            if parent != "testsuite":
+                raise ValueError
+            self.totals["tests"] += 1
+            self.results.clear()
+        elif parent == "testcase" and tag in self.outcomes and tag not in self.results:
+            self.results.add(tag)
+            self.totals[self.outcomes[tag]] += 1
+
+    def end(self, tag):
+        if tag not in ("testsuite", "testsuites"):
+            return
+        suite, line, declared, before = self.stack.pop()
+        for field, raw in declared.items():
+            self.checked += 1
+            key = self.fields[field]
+            observed = self.totals[key] - before[key]
+            value = int(raw) if re.fullmatch("[0-9]{1,18}", raw) else None
+            if value != observed:
+                self.issues += 1
+                if len(self.examples) < 50:
+                    self.examples.append(dict(suite=suite, line=line, field=field,
+                                              declared=value, observed=observed))
+
+
+def counts(argv):
+    parser = argparse.ArgumentParser(description="Compare declared JUnit counts with case elements.",
+                                     allow_abbrev=False)
+    parser.add_argument("report", type=Path)
+    args = parser.parse_args(argv)
+    audit = SuiteCounts()
+    try:
+        measure_report(args.report, audit=audit)
+    except (OSError, ValueError, RuntimeError, LookupError, expat.ExpatError):
+        print("Cannot inspect report. Check XML and suite structure.", file=sys.stderr)
+        return 2
+    print(json.dumps(dict(suites=audit.suites, totals=audit.totals, checked=audit.checked,
+                          issues=audit.issues, examples=audit.examples)))
+    return int(bool(audit.issues))
+
+
 def repeated_output(argv):
     parser = argparse.ArgumentParser(description="Find repeated output blocks within each test.",
                                      allow_abbrev=False)
@@ -363,7 +424,7 @@ def repeated_output(argv):
     return int(bool(repeats))
 
 
-def measure_report(path, visit_case=None, *, visit_timing=None, visit_output=None):
+def measure_report(path, visit_case=None, *, visit_timing=None, visit_output=None, audit=None):
     """Stream a diagnostic report, optionally visiting testcase start tags."""
     limit = 128 * 1024 * 1024
     if regular(path).st_size > limit:
@@ -395,6 +456,8 @@ def measure_report(path, visit_case=None, *, visit_timing=None, visit_output=Non
             raise ValueError
         if len(stack) >= 256 or ":" in tag or any(":" in k or k == "xmlns" for k in attrs):
             raise ValueError
+        if audit is not None:
+            audit.start(tag, attrs, stack[-1][0] if stack else None, parser.CurrentLineNumber)
         case = stack[-1][1] if stack else None
         suite_file = stack[-1][3] if stack else ""
         if tag == "testsuite":
@@ -428,6 +491,8 @@ def measure_report(path, visit_case=None, *, visit_timing=None, visit_output=Non
 
     def end(tag):
         nonlocal capture
+        if audit is not None:
+            audit.end(tag)
         label, case, count, _ = stack.pop()
         if capture is not None:
             hasher, nonblank, line = capture
@@ -718,7 +783,7 @@ def sizes(argv):
 def main(argv):
     commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes,
                 "duplicates": duplicates, "timings": timings, "attachments": attachments,
-                "characters": characters, "repeated-output": repeated_output}
+                "counts": counts, "characters": characters, "repeated-output": repeated_output}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -727,7 +792,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See inventory, retries, skips, duplicates, timings, attachments, characters, repeated-output or sizes with --help")
+                                            "See inventory, retries, skips, duplicates, timings, attachments, counts, characters, repeated-output or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)

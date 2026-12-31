@@ -12,6 +12,55 @@ PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
 
 
+class CountTests(unittest.TestCase):
+    def check(self, data, status):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "PRIVATE.xml"
+            path.write_bytes(data)
+            p = subprocess.run(PY + [TOOL, "counts", path], capture_output=True)
+            self.assertEqual(p.returncode, status, p.stderr)
+            self.assertNotIn(b"PRIVATE", p.stdout + p.stderr)
+            self.assertEqual(path.read_bytes(), data)
+            if status != 2:
+                return json.loads(p.stdout)
+
+    def test_nested(self):
+        data = b"""<testsuites tests="3" errors="1" failures="1" skipped="1">
+<testsuite tests="2" skips="1">
+<testcase><skipped/></testcase>
+<testsuite failures="1"><testcase><failure/><failure/><rerunError/></testcase></testsuite>
+</testsuite>
+<testsuite tests="1" errors="1"><testcase><error/></testcase></testsuite>
+</testsuites>"""
+        result = self.check(data, 0)
+        self.assertEqual(result, dict(suites=4, checked=9, issues=0, examples=[],
+                                      totals=dict(tests=3, errors=1, failures=1, skipped=1)))
+
+    def test_teardown_and_invalid(self):
+        result = self.check(b'<testsuites>\n<testsuite tests="2" errors="PRIVATE" skipped="1">'
+                            b'<testcase><skipped/></testcase></testsuite></testsuites>', 1)
+        self.assertEqual(result["examples"], [
+            dict(suite=2, line=2, field="tests", declared=2, observed=1),
+            dict(suite=2, line=2, field="errors", declared=None, observed=0)])
+
+    def test_cap(self):
+        suite = b'<testsuite tests="-1"><testcase/></testsuite>'
+        result = self.check(b'<testsuites>' + suite * 52 + b'</testsuites>', 1)
+        self.assertEqual((result["issues"], len(result["examples"])), (52, 50))
+
+    def test_no_attributes(self):
+        data = b'<testsuite><testcase><error/><failure/></testcase></testsuite>'
+        result = self.check(data, 0)
+        self.assertEqual(result["checked"], 0)
+        self.assertEqual(result["totals"], dict(tests=1, errors=1, failures=1, skipped=0))
+
+    def test_invalid(self):
+        for data in (b'<testsuites><testcase/></testsuites>', b'<testsuite/>',
+                     b'<testsuite><testcase><testsuite/></testcase></testsuite>',
+                     b'<!DOCTYPE testsuite>' + XML.encode(), XML.encode() + b'PRIVATE'):
+            self.check(data, 2)
+
+
 class RepeatedOutputTests(unittest.TestCase):
     def check(self, data, status):
         with tempfile.TemporaryDirectory() as folder:
