@@ -241,6 +241,31 @@ Use a finished, trusted UTF-8 report up to 128 MiB. Other encodings
 can be misidentified as control characters. A clean character scan
 does not certify test results or validate the entire JUnit schema.
 
+## Locate repeated captured output
+
+A skipped test can have two identical output blocks in one report
+([pytest issue 15761](https://github.com/pytest-dev/pytest/issues/15761)).
+Use this read-only check when logs look inflated even though case IDs are unique.
+
+```sh
+python junit_recheck.py repeated-output results.xml
+```
+
+Exit 0 means no repeats. Exit 1 means at least one repeat. In both cases
+JSON counts cases, nonblank blocks checked, extra copies and their combined
+UTF-8 text size (`redundant_bytes`). The first 50 examples show one-based
+case position, stream, first and repeated opening lines and bytes per copy.
+Neither captured text nor hashes are printed.
+
+Only direct text-only `system-out` and `system-err` children of a testcase
+are checked, separately per stream and case. Comparison uses length and
+SHA-256 after XML decoding and newline normalization, preserving surrounding
+spaces. Repeated lines inside one block are ignored. Retry attempts can
+legitimately print identical output, so inspect before gating builds.
+Exit 2 indicates unreadable or unsupported input. Use unnamespaced UTF-8
+JUnit XML up to 128 MiB, depth at most 256, without DTDs, with at least
+one testcase directly under a testsuite. Nested cases are unsupported.
+
 ## Find oversized fields before uploading XML
 
 A verbose failure can put an entire diff in a single message attribute

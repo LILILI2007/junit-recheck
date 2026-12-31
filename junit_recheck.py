@@ -328,7 +328,42 @@ def skips(argv):
     return int(bool(added or changed))
 
 
-def measure_report(path, visit_case=None, *, visit_timing=None):
+def repeated_output(argv):
+    parser = argparse.ArgumentParser(description="Find repeated output blocks within each test.",
+                                     allow_abbrev=False)
+    parser.add_argument("report", type=Path)
+    args = parser.parse_args(argv)
+    seen = {}
+    examples = []
+    current = checked = repeats = redundant = 0
+
+    def visit(case, stream, line, size, fingerprint):
+        nonlocal current, checked, repeats, redundant
+        if case != current:
+            current = case
+            seen.clear()
+        checked += 1
+        key = stream, size, fingerprint
+        if key not in seen:
+            seen[key] = line
+            return
+        repeats += 1
+        redundant += size
+        if len(examples) < 50:
+            examples.append(dict(case=case, stream=stream, first_line=seen[key],
+                                 line=line, bytes=size))
+
+    try:
+        report = measure_report(args.report, visit_output=visit)
+    except (OSError, ValueError, RuntimeError, LookupError, expat.ExpatError):
+        print("Cannot inspect report. Check XML and output structure.", file=sys.stderr)
+        return 2
+    print(json.dumps(dict(cases=report["cases"], checked=checked, repeats=repeats,
+                          redundant_bytes=redundant, examples=examples)))
+    return int(bool(repeats))
+
+
+def measure_report(path, visit_case=None, *, visit_timing=None, visit_output=None):
     """Stream a diagnostic report, optionally visiting testcase start tags."""
     limit = 128 * 1024 * 1024
     if regular(path).st_size > limit:
@@ -338,6 +373,8 @@ def measure_report(path, visit_case=None, *, visit_timing=None):
     stack = []
     peaks = {}
     cases = 0
+
+    capture = None
 
     def record(label, case, size):
         if label not in peaks or size > peaks[label]["bytes"]:
@@ -351,7 +388,9 @@ def measure_report(path, visit_case=None, *, visit_timing=None):
             raise ValueError
 
     def start(tag, attrs):
-        nonlocal cases
+        nonlocal cases, capture
+        if capture is not None:
+            raise ValueError
         if not stack and tag not in ("testsuite", "testsuites"):
             raise ValueError
         if len(stack) >= 256 or ":" in tag or any(":" in k or k == "xmlns" for k in attrs):
@@ -361,7 +400,9 @@ def measure_report(path, visit_case=None, *, visit_timing=None):
         if tag == "testsuite":
             suite_file = attrs.get("file", "")
         if tag == "testcase":
-            if visit_timing is not None and (not stack or stack[-1][0] != "testsuite"):
+            if (visit_timing or visit_output) and (not stack or stack[-1][0] != "testsuite"):
+                raise ValueError
+            if visit_output and case is not None:
                 raise ValueError
             cases += 1
             case = cases
@@ -370,6 +411,8 @@ def measure_report(path, visit_case=None, *, visit_timing=None):
             if visit_case is not None:
                 visit_case(attrs, case, parser.CurrentLineNumber)
         label = tag if tag in labels else "other"
+        if visit_output and stack and stack[-1][0] == "testcase" and tag in ("system-out", "system-err"):
+            capture = [hashlib.sha256(), False, parser.CurrentLineNumber]
         stack.append([label, case, 0, suite_file])
         for key, value in attrs.items():
             field = key if key in ("message", "value", "name", "classname") else "other"
@@ -377,10 +420,20 @@ def measure_report(path, visit_case=None, *, visit_timing=None):
 
     def data(text):
         if stack:
-            stack[-1][2] += len(text.encode())
+            chunk = text.encode()
+            stack[-1][2] += len(chunk)
+            if capture is not None:
+                capture[0].update(chunk)
+                capture[1] |= bool(text.strip())
 
     def end(tag):
+        nonlocal capture
         label, case, count, _ = stack.pop()
+        if capture is not None:
+            hasher, nonblank, line = capture
+            if nonblank:
+                visit_output(case, label, line, count, hasher.digest())
+            capture = None
         if count:
             record(label + ".text", case, count)
 
@@ -665,7 +718,7 @@ def sizes(argv):
 def main(argv):
     commands = {"inventory": inventory, "retries": retries, "skips": skips, "sizes": sizes,
                 "duplicates": duplicates, "timings": timings, "attachments": attachments,
-                "characters": characters}
+                "characters": characters, "repeated-output": repeated_output}
     if argv and argv[0] in commands:
         try:
             return commands[argv[0]](argv[1:])
@@ -674,7 +727,7 @@ def main(argv):
             return 2
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Append -- and the exact test command in both modes. "
-                                            "See inventory, retries, skips, duplicates, timings, attachments, characters or sizes with --help")
+                                            "See inventory, retries, skips, duplicates, timings, attachments, characters, repeated-output or sizes with --help")
     parser.add_argument("mode", choices=["run", "check"])
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--report", type=Path, required=True)

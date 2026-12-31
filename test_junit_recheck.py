@@ -12,6 +12,48 @@ PY = [sys.executable, "-I", "-B"]
 XML = '<testsuite tests="1"><testcase classname="x" name="one"/></testsuite>'
 
 
+class RepeatedOutputTests(unittest.TestCase):
+    def check(self, data, status):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "PRIVATE.xml"
+            path.write_bytes(data)
+            p = subprocess.run(PY + [TOOL, "repeated-output", path], capture_output=True)
+            self.assertEqual(p.returncode, status, p.stderr)
+            self.assertNotIn(b"PRIVATE", p.stdout + p.stderr)
+            self.assertEqual(path.read_bytes(), data)
+            if status != 2:
+                return json.loads(p.stdout)
+
+    def test_scope(self):
+        block = "<system-out>PRIVATE</system-out>"
+        case = "<testcase>" + block + "<system-err>PRIVATE</system-err><system-out> PRIVATE</system-out></testcase>"
+        result = self.check(("<testsuite>" + block * 2 + case * 2 + "</testsuite>").encode(), 0)
+        self.assertEqual(result, dict(cases=2, checked=6, repeats=0, redundant_bytes=0, examples=[]))
+
+    def test_parsed_text(self):
+        result = self.check(("<testsuite><testcase>\n<system-err>\u00e9&amp;</system-err>\n"
+                             "<system-err>other</system-err>\n<system-err><![CDATA[\u00e9&]]></system-err>"
+                             "<system-out> </system-out>" "<system-out> </system-out>"
+                             "</testcase></testsuite>").encode(), 1)
+        self.assertEqual(result["checked"], 3)
+        self.assertEqual(result["examples"], [dict(case=1, stream="system-err", first_line=2,
+                                                   line=4, bytes=3)])
+
+    def test_cap_and_chunking(self):
+        block = b"<system-out>" + b"PRIVATE" * 40000 + b"</system-out>"
+        result = self.check(b"<testsuite><testcase>" + block * 52 + b"</testcase></testsuite>", 1)
+        self.assertEqual(len(result["examples"]), 50)
+        self.assertEqual(result["repeats"], 51)
+        self.assertEqual(result["redundant_bytes"], 51 * 280000)
+
+    def test_invalid(self):
+        for data in (b"<testsuite><testcase><testsuite><testcase/></testsuite></testcase></testsuite>",
+                     b"<testsuite/>", b"PRIVATE", b"<!DOCTYPE testsuite>" + XML.encode(),
+                     b"<testsuite><testcase><system-out><x/></system-out></testcase></testsuite>",
+                     b"<testsuite><testcase><system-out>x</system-out><system-out>x</system-out>"):
+            self.check(data, 2)
+
+
 class CharacterTests(unittest.TestCase):
     def check(self, data, status):
         with tempfile.TemporaryDirectory() as folder:
